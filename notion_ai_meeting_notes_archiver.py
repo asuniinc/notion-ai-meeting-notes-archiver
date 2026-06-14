@@ -61,7 +61,8 @@ RAW_FORMAT_TAG_IEEE_FLOAT = 3
 WAV_HEADER_BYTES = 44
 SINGLE_UPLOAD_LIMIT = 20 * 1024 * 1024
 MULTIPART_CHUNK_BYTES = 10 * 1024 * 1024
-RAW_MIN_DURATION_SECONDS = 10
+RAW_MIN_DURATION_SECONDS = 60
+RAW_MIN_TRANSCRIPTION_START_MATCH_SECONDS = 60
 DEFAULT_MIN_STABLE_SECONDS = 600
 TRANSCRIPTION_MATCH_WINDOW_SECONDS = 45
 TRANSCRIPTION_AMBIGUITY_MARGIN_SECONDS = 15
@@ -287,6 +288,74 @@ def convert_raw_to_wav(src: Path, dst: Path) -> None:
     tmp.replace(dst)
 
 
+def raw_pcm_sample_stats(path: Path, *, max_bytes: int = 256 * 1024) -> dict[str, float]:
+    sample = bytearray()
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size <= max_bytes:
+                sample.extend(fh.read(max_bytes))
+            else:
+                chunk = max_bytes // 3
+                chunk -= chunk % RAW_BYTES_PER_SAMPLE
+                for offset in (0, max(0, size // 2 - chunk // 2), max(0, size - chunk)):
+                    fh.seek(offset - (offset % RAW_BYTES_PER_SAMPLE))
+                    sample.extend(fh.read(chunk))
+    except OSError:
+        return {
+            "samples": 0.0,
+            "finite_ratio": 0.0,
+            "in_range_ratio": 0.0,
+            "rms": 0.0,
+            "peak": 0.0,
+        }
+    usable = len(sample) - (len(sample) % RAW_BYTES_PER_SAMPLE)
+    if usable <= 0:
+        return {
+            "samples": 0.0,
+            "finite_ratio": 0.0,
+            "in_range_ratio": 0.0,
+            "rms": 0.0,
+            "peak": 0.0,
+        }
+    values = struct.unpack(f"<{usable // RAW_BYTES_PER_SAMPLE}f", sample[:usable])
+    finite = 0
+    in_range = 0
+    squared_sum = 0.0
+    peak = 0.0
+    for value in values:
+        if not math.isfinite(value):
+            continue
+        finite += 1
+        absolute = abs(value)
+        peak = max(peak, absolute)
+        if absolute <= 1.25:
+            in_range += 1
+            squared_sum += value * value
+    samples = len(values)
+    rms = math.sqrt(squared_sum / in_range) if in_range else 0.0
+    return {
+        "samples": float(samples),
+        "finite_ratio": finite / samples,
+        "in_range_ratio": in_range / samples,
+        "rms": rms,
+        "peak": peak,
+    }
+
+
+def has_plausible_raw_pcm_samples(path: Path) -> bool:
+    stats = raw_pcm_sample_stats(path)
+    if stats["samples"] <= 0:
+        return False
+    if stats["finite_ratio"] < 0.999:
+        return False
+    if stats["in_range_ratio"] < 0.995:
+        return False
+    if stats["peak"] > 1.5:
+        return False
+    return True
+
+
 def path_is_inside(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -374,6 +443,8 @@ def is_plausible_raw_pcm(path: Path, min_size: int) -> bool:
         return False
     duration = raw_duration_seconds(stat.st_size)
     if duration < RAW_MIN_DURATION_SECONDS or duration > 8 * 60 * 60:
+        return False
+    if not has_plausible_raw_pcm_samples(path):
         return False
     return True
 
@@ -1277,6 +1348,10 @@ def match_transcription_contexts(
             else:
                 score = end_delta
                 reason = f"end_delta={end_delta:.1f}s"
+            if reason.startswith("start_delta=") and (
+                candidate.duration_seconds < RAW_MIN_TRANSCRIPTION_START_MATCH_SECONDS
+            ):
+                continue
             matches.append((score, reason, context))
         if not matches:
             continue

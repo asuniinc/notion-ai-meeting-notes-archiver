@@ -89,6 +89,8 @@ python3 notion_ai_meeting_notes_archiver.py doctor --test-page-url "https://www.
 
 - 5分おきに確認します。
 - 録音中のファイルを誤ってアップロードしないよう、最終更新から600秒待ちます。
+- 誤検出を防ぐため、1分未満の録音候補は自動アップロードしません。
+- Notion内部の別ファイルを誤って音声扱いしないよう、raw PCMとして妥当か確認します。
 - アップロード成功後、復元したローカルWAVは削除します。
 
 ## 更新
@@ -124,6 +126,7 @@ python3 notion_ai_meeting_notes_archiver.py setup
 
 - 録音終了直後は600秒待ちます。
 - NotionデスクトップアプリのローカルDB反映に数分かかることがあります。
+- 1分未満の録音は誤検出防止のため自動アップロード対象外です。
 - `status` で `最新エラー` を確認してください。
 - `doctor --test-page-url` で、Notionページへ書き込めるか確認してください。
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import sqlite3
+import struct
 import tempfile
 import time
 import unittest
@@ -127,6 +128,75 @@ class ArchiverTests(unittest.TestCase):
         self.assertIsNotNone(candidate.event)
         self.assertEqual(candidate.page_id, "page-1")
 
+    def test_transcription_start_match_rejects_short_candidate(self) -> None:
+        candidate = arch.RawCandidate(
+            raw_path=Path("/tmp/raw"),
+            size=16 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE,
+            mtime=local_dt(12, 0, 16),
+            duration_seconds=16,
+            expected_filename="Audio Recording 2026-06-03 at 12.00.16 PM.wav",
+        )
+        contexts = [
+            arch.TranscriptionContext(
+                block_id="block-1",
+                title=None,
+                started_at=local_dt(12, 0),
+                ended_at=None,
+                page_id="page-1",
+            ),
+        ]
+
+        arch.match_transcription_contexts([candidate], contexts, Path("notion.db"))
+
+        self.assertIsNone(candidate.event)
+
+    def test_transcription_end_match_accepts_short_candidate(self) -> None:
+        candidate = arch.RawCandidate(
+            raw_path=Path("/tmp/raw"),
+            size=16 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE,
+            mtime=local_dt(12, 0, 16),
+            duration_seconds=16,
+            expected_filename="Audio Recording 2026-06-03 at 12.00.16 PM.wav",
+        )
+        contexts = [
+            arch.TranscriptionContext(
+                block_id="block-1",
+                title=None,
+                started_at=local_dt(11, 59),
+                ended_at=local_dt(12, 0, 16),
+                page_id="page-1",
+            ),
+        ]
+
+        arch.match_transcription_contexts([candidate], contexts, Path("notion.db"))
+
+        self.assertIsNotNone(candidate.event)
+        self.assertEqual(candidate.page_id, "page-1")
+
+    def test_plausible_raw_pcm_rejects_out_of_range_float_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "raw"
+            samples = 70 * arch.RAW_SAMPLE_RATE
+            path.write_bytes(struct.pack("<f", 99.0) * samples)
+
+            self.assertFalse(arch.is_plausible_raw_pcm(path, min_size=1))
+
+    def test_plausible_raw_pcm_accepts_float_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "raw"
+            samples = 70 * arch.RAW_SAMPLE_RATE
+            path.write_bytes(struct.pack("<f", 0.05) * samples)
+
+            self.assertTrue(arch.is_plausible_raw_pcm(path, min_size=1))
+
+    def test_plausible_raw_pcm_rejects_short_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "raw"
+            samples = 16 * arch.RAW_SAMPLE_RATE
+            path.write_bytes(struct.pack("<f", 0.05) * samples)
+
+            self.assertFalse(arch.is_plausible_raw_pcm(path, min_size=1))
+
     def test_find_archived_audio_block_by_marker(self) -> None:
         client = arch.NotionClient("test-token")
         raw_sha = "a" * 64
@@ -180,7 +250,7 @@ class ArchiverTests(unittest.TestCase):
             second_raw_root = notion_root / "File System" / "001" / "t" / "31"
             raw_root.mkdir(parents=True)
             second_raw_root.mkdir(parents=True)
-            size = 12 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE
+            size = 70 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE
             recent = raw_root / "recent"
             stable = raw_root / "stable"
             second_stable = second_raw_root / "second-stable"
