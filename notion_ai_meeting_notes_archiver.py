@@ -1682,6 +1682,13 @@ def last_nonempty_line(path: Path) -> str | None:
     return None
 
 
+def stderr_is_older_than_stdout(stdout_path: Path, stderr_path: Path) -> bool:
+    try:
+        return stderr_path.stat().st_mtime <= stdout_path.stat().st_mtime
+    except OSError:
+        return False
+
+
 def uploaded_manifest_summary(archive_dir: Path) -> dict[str, Any]:
     manifest_path = archive_dir / ".notion_meeting_notes_manifest.sqlite3"
     if not manifest_path.exists():
@@ -2138,6 +2145,8 @@ def status_command(args: argparse.Namespace, config: dict[str, Any]) -> int:
 
     last_out = last_nonempty_line(stdout_path)
     last_err = last_nonempty_line(stderr_path)
+    if last_err and last_out and stderr_is_older_than_stdout(stdout_path, stderr_path):
+        last_err = None
     print(f"最新ログ: {last_out or 'なし'}")
     print(f"最新エラー: {last_err or 'なし'}")
     return 0

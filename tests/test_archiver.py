@@ -356,6 +356,19 @@ class ArchiverTests(unittest.TestCase):
             self.assertEqual(deleted, 1)
             self.assertFalse(wav.exists())
 
+    def test_stderr_is_older_than_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stdout = root / "out.log"
+            stderr = root / "err.log"
+            stdout.write_text("done\n")
+            stderr.write_text("old error\n")
+            now = time.time()
+            os.utime(stderr, (now - 10, now - 10))
+            os.utime(stdout, (now, now))
+
+            self.assertTrue(arch.stderr_is_older_than_stdout(stdout, stderr))
+
     def test_local_notion_db_opens_path_with_spaces(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "Notion DB With Spaces.sqlite"
