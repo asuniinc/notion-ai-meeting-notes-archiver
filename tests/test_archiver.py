@@ -81,14 +81,14 @@ class ArchiverTests(unittest.TestCase):
                 block_id="block-1",
                 title=None,
                 started_at=local_dt(12, 0),
-                ended_at=None,
+                ended_at=local_dt(12, 10),
                 page_id="page-1",
             ),
             arch.TranscriptionContext(
                 block_id="block-2",
                 title=None,
                 started_at=local_dt(12, 0, 30),
-                ended_at=None,
+                ended_at=local_dt(12, 10, 30),
                 page_id="page-2",
             ),
         ]
@@ -97,6 +97,70 @@ class ArchiverTests(unittest.TestCase):
 
         self.assertIsNotNone(candidate.event)
         self.assertEqual(candidate.page_id, "page-1")
+
+    def test_transcription_match_rejects_recently_edited_context(self) -> None:
+        candidate = arch.RawCandidate(
+            raw_path=Path("/tmp/raw"),
+            size=60 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE,
+            mtime=local_dt(12, 10),
+            duration_seconds=600,
+            expected_filename="Audio Recording 2026-06-03 at 12.10.00 PM.wav",
+        )
+        contexts = [
+            arch.TranscriptionContext(
+                block_id="block-1",
+                title=None,
+                started_at=local_dt(12, 0),
+                ended_at=local_dt(12, 9, 45),
+                page_id="page-1",
+            ),
+        ]
+
+        arch.match_transcription_contexts(
+            [candidate],
+            contexts,
+            Path("notion.db"),
+            now=local_dt(12, 10),
+            min_ready_seconds=600,
+        )
+
+        self.assertIsNone(candidate.event)
+
+    def test_select_best_candidate_per_transcription_keeps_largest(self) -> None:
+        smaller = arch.RawCandidate(
+            raw_path=Path("/tmp/small"),
+            size=100,
+            mtime=local_dt(12, 10),
+            duration_seconds=60,
+            expected_filename="small.wav",
+            source_block_id="transcription-1",
+            event=arch.RecordingEvent(
+                filename="small.wav",
+                recorded_at=local_dt(12, 10),
+                source_path="notion.db:transcription:transcription-1:end_delta=0.0s",
+                byte_offset=-1,
+                ids=["transcription-1"],
+            ),
+        )
+        larger = arch.RawCandidate(
+            raw_path=Path("/tmp/large"),
+            size=200,
+            mtime=local_dt(12, 11),
+            duration_seconds=120,
+            expected_filename="large.wav",
+            source_block_id="transcription-1",
+            event=arch.RecordingEvent(
+                filename="large.wav",
+                recorded_at=local_dt(12, 11),
+                source_path="notion.db:transcription:transcription-1:end_delta=0.0s",
+                byte_offset=-1,
+                ids=["transcription-1"],
+            ),
+        )
+
+        selected = arch.select_best_candidate_per_transcription([smaller, larger])
+
+        self.assertEqual(selected, [larger])
 
     def test_transcription_match_accepts_exact_end_over_nearby_candidate(self) -> None:
         candidate = arch.RawCandidate(

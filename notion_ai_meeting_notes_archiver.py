@@ -67,6 +67,7 @@ DEFAULT_MIN_STABLE_SECONDS = 600
 TRANSCRIPTION_MATCH_WINDOW_SECONDS = 45
 TRANSCRIPTION_AMBIGUITY_MARGIN_SECONDS = 15
 TRANSCRIPTION_EXACT_END_SECONDS = 1
+TRANSCRIPTION_READY_SECONDS = 600
 ARCHIVE_MARKER_PREFIX = "Notion AI Meeting Notes Archive ID:"
 
 AUDIO_NAME_RE = re.compile(
@@ -1320,7 +1321,11 @@ def match_transcription_contexts(
     candidates: list[RawCandidate],
     contexts: list[TranscriptionContext],
     notion_db: Path,
+    *,
+    now: dt.datetime | None = None,
+    min_ready_seconds: int = TRANSCRIPTION_READY_SECONDS,
 ) -> None:
+    now = now or dt.datetime.now().astimezone()
     for candidate in candidates:
         if candidate.event:
             continue
@@ -1330,6 +1335,10 @@ def match_transcription_contexts(
         matches: list[tuple[float, str, TranscriptionContext]] = []
         for context in contexts:
             if not context.page_id:
+                continue
+            if not context.ended_at:
+                continue
+            if (now - context.ended_at).total_seconds() < min_ready_seconds:
                 continue
             start_delta = abs(
                 (context.started_at - candidate_started_at).total_seconds()
@@ -1389,6 +1398,27 @@ def match_transcription_contexts(
         candidate.page_path = candidate.page_path or context.page_path
         candidate.page_url = candidate.page_url or context.page_url
         candidate.source_block_id = candidate.source_block_id or context.block_id
+
+
+def select_best_candidate_per_transcription(
+    candidates: list[RawCandidate],
+) -> list[RawCandidate]:
+    selected: list[RawCandidate] = []
+    by_transcription: dict[str, RawCandidate] = {}
+    for candidate in candidates:
+        source = candidate.event.source_path if candidate.event else ""
+        key = candidate.source_block_id if ":transcription:" in source else None
+        if not key:
+            selected.append(candidate)
+            continue
+        current = by_transcription.get(key)
+        if current is None or (candidate.size, candidate.mtime) > (
+            current.size,
+            current.mtime,
+        ):
+            by_transcription[key] = candidate
+    selected.extend(by_transcription.values())
+    return sorted(selected, key=lambda item: item.mtime)
 
 
 def build_archive_paths(
@@ -1764,7 +1794,9 @@ def scan_command(args: argparse.Namespace, config: dict[str, Any]) -> int:
         candidates,
         extract_db_transcription_contexts(notion_db),
         notion_db,
+        min_ready_seconds=max(args.min_stable_seconds, TRANSCRIPTION_READY_SECONDS),
     )
+    candidates = select_best_candidate_per_transcription(candidates)
     client = notion_client_from_config(config) if args.resolve else None
     resolve_candidates(candidates, client, args.fallback_page_id or config.get("fallback_page_id"))
     if args.json:
@@ -1865,6 +1897,7 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
             candidates,
             extract_db_transcription_contexts(notion_db),
             notion_db,
+            min_ready_seconds=max(args.min_stable_seconds, TRANSCRIPTION_READY_SECONDS),
         )
         if getattr(args, "only_transcription_matches", False):
             candidates = [
@@ -1874,6 +1907,7 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
             ]
         if not args.include_unmatched:
             candidates = [candidate for candidate in candidates if candidate.event]
+        candidates = select_best_candidate_per_transcription(candidates)
     client = notion_client_from_config(config) if args.upload and not args.dry_run else None
     fallback_page_id = args.fallback_page_id or config.get("fallback_page_id")
     resolve_candidates(candidates, client, fallback_page_id)
