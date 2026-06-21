@@ -24,6 +24,7 @@ import os
 import plistlib
 import re
 import shutil
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -289,6 +290,141 @@ def convert_raw_to_wav(src: Path, dst: Path) -> None:
     tmp.replace(dst)
 
 
+def seconds_to_raw_bytes(seconds: float) -> int:
+    samples = max(0, round(seconds * RAW_SAMPLE_RATE))
+    return samples * RAW_CHANNELS * RAW_BYTES_PER_SAMPLE
+
+
+def candidate_ended_at(candidate: RawCandidate) -> dt.datetime:
+    try:
+        return local_datetime_from_ts(candidate.raw_path.stat().st_mtime)
+    except OSError:
+        return candidate.mtime
+
+
+def candidate_started_at(candidate: RawCandidate) -> dt.datetime:
+    return candidate_ended_at(candidate) - dt.timedelta(seconds=candidate.duration_seconds)
+
+
+def write_zero_bytes(handle: Any, size: int) -> None:
+    chunk = b"\0" * min(1024 * 1024, size)
+    remaining = size
+    while remaining > 0:
+        current = chunk if remaining >= len(chunk) else b"\0" * remaining
+        handle.write(current)
+        remaining -= len(current)
+
+
+def update_digest_with_zero_bytes(digest: Any, size: int) -> None:
+    chunk = b"\0" * min(1024 * 1024, size)
+    remaining = size
+    while remaining > 0:
+        current = chunk if remaining >= len(chunk) else b"\0" * remaining
+        digest.update(current)
+        remaining -= len(current)
+
+
+def copy_raw_range(
+    src: Path,
+    dst: Any | None,
+    *,
+    offset: int = 0,
+    length: int | None = None,
+    digest: Any | None = None,
+) -> None:
+    with src.open("rb") as fin:
+        if offset:
+            fin.seek(offset)
+        remaining = length
+        while remaining is None or remaining > 0:
+            read_size = 1024 * 1024 if remaining is None else min(1024 * 1024, remaining)
+            chunk = fin.read(read_size)
+            if not chunk:
+                break
+            if digest:
+                digest.update(chunk)
+            if dst:
+                dst.write(chunk)
+            if remaining is not None:
+                remaining -= len(chunk)
+
+
+def archive_parts_for_candidates(candidates: list[RawCandidate]) -> list[ArchivePart]:
+    ordered = sorted(
+        candidates,
+        key=lambda item: (candidate_started_at(item), item.mtime, item.raw_path.name),
+    )
+    parts: list[ArchivePart] = []
+    timeline_end: dt.datetime | None = None
+    for candidate in ordered:
+        started_at = candidate_started_at(candidate)
+        ended_at = candidate_ended_at(candidate)
+        if timeline_end is None:
+            parts.append(ArchivePart(candidate))
+            timeline_end = ended_at
+            continue
+        gap_seconds = (started_at - timeline_end).total_seconds()
+        if gap_seconds > 0:
+            parts.append(
+                ArchivePart(
+                    candidate,
+                    silence_before_bytes=seconds_to_raw_bytes(gap_seconds),
+                )
+            )
+            timeline_end = ended_at
+            continue
+        if ended_at <= timeline_end:
+            continue
+        offset_bytes = seconds_to_raw_bytes(-gap_seconds)
+        if offset_bytes >= candidate.size:
+            continue
+        parts.append(ArchivePart(candidate, offset_bytes=offset_bytes))
+        timeline_end = ended_at
+    return parts
+
+
+def archive_candidate_from_raws(candidates: list[RawCandidate]) -> ArchiveCandidate | None:
+    parts = archive_parts_for_candidates(candidates)
+    if not parts:
+        return None
+    return ArchiveCandidate(
+        candidates=sorted(candidates, key=lambda item: candidate_ended_at(item)),
+        parts=parts,
+    )
+
+
+def archive_candidate_sha256(candidate: ArchiveCandidate) -> str:
+    digest = hashlib.sha256()
+    for part in candidate.parts:
+        if part.silence_before_bytes:
+            update_digest_with_zero_bytes(digest, part.silence_before_bytes)
+        copy_raw_range(
+            part.candidate.raw_path,
+            None,
+            offset=part.offset_bytes,
+            length=part.included_bytes,
+            digest=digest,
+        )
+    return digest.hexdigest()
+
+
+def convert_archive_candidate_to_wav(candidate: ArchiveCandidate, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    with tmp.open("wb") as fout:
+        fout.write(wav_header(candidate.size))
+        for part in candidate.parts:
+            if part.silence_before_bytes:
+                write_zero_bytes(fout, part.silence_before_bytes)
+            copy_raw_range(
+                part.candidate.raw_path,
+                fout,
+                offset=part.offset_bytes,
+                length=part.included_bytes,
+            )
+    tmp.replace(dst)
+
+
 def raw_pcm_sample_stats(path: Path, *, max_bytes: int = 256 * 1024) -> dict[str, float]:
     sample = bytearray()
     try:
@@ -483,6 +619,76 @@ class RawCandidate:
 
 
 @dataclasses.dataclass
+class ArchivePart:
+    candidate: RawCandidate
+    offset_bytes: int = 0
+    silence_before_bytes: int = 0
+
+    @property
+    def included_bytes(self) -> int:
+        return max(0, self.candidate.size - self.offset_bytes)
+
+
+@dataclasses.dataclass
+class ArchiveCandidate:
+    candidates: list[RawCandidate]
+    parts: list[ArchivePart]
+
+    @property
+    def primary(self) -> RawCandidate:
+        return max(self.candidates, key=lambda item: (candidate_ended_at(item), item.size))
+
+    @property
+    def mtime(self) -> dt.datetime:
+        return max(candidate_ended_at(part.candidate) for part in self.parts)
+
+    @property
+    def size(self) -> int:
+        return sum(part.silence_before_bytes + part.included_bytes for part in self.parts)
+
+    @property
+    def duration_seconds(self) -> float:
+        return raw_duration_seconds(self.size)
+
+    @property
+    def expected_filename(self) -> str:
+        return self.primary.expected_filename
+
+    @property
+    def page_id(self) -> str | None:
+        return self.primary.page_id
+
+    @property
+    def page_title(self) -> str | None:
+        return self.primary.page_title
+
+    @property
+    def page_path(self) -> str | None:
+        return self.primary.page_path
+
+    @property
+    def page_url(self) -> str | None:
+        return self.primary.page_url
+
+    @property
+    def source_block_id(self) -> str | None:
+        return self.primary.source_block_id
+
+    @property
+    def event(self) -> RecordingEvent | None:
+        return self.primary.event
+
+    @property
+    def raw_paths(self) -> list[Path]:
+        return [candidate.raw_path for candidate in self.candidates]
+
+    def display_source(self) -> str:
+        if len(self.raw_paths) == 1:
+            return str(self.raw_paths[0])
+        return " + ".join(str(path) for path in self.raw_paths)
+
+
+@dataclasses.dataclass
 class TranscriptionContext:
     block_id: str
     title: str | None
@@ -646,6 +852,8 @@ class NotionClient:
             raise NotionApiError(f"{method} {url} returned {exc.code}: {payload}") from exc
         except urllib.error.URLError as exc:
             raise NotionApiError(f"{method} {url} failed: {exc.reason}") from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise NotionApiError(f"{method} {url} timed out: {exc}") from exc
         if not payload:
             return {}
         return json.loads(payload.decode("utf-8"))
@@ -709,6 +917,10 @@ class NotionClient:
         except urllib.error.URLError as exc:
             raise NotionApiError(
                 f"POST /file_uploads/{upload_id}/send failed: {exc.reason}"
+            ) from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise NotionApiError(
+                f"POST /file_uploads/{upload_id}/send timed out: {exc}"
             ) from exc
         return json.loads(payload.decode("utf-8"))
 
@@ -1395,30 +1607,36 @@ def match_transcription_contexts(
         candidate.source_block_id = candidate.source_block_id or context.block_id
 
 
-def select_best_candidate_per_transcription(
+def transcription_group_key(candidate: RawCandidate) -> str | None:
+    source = candidate.event.source_path if candidate.event else ""
+    if ":transcription:" not in source:
+        return None
+    return candidate.source_block_id
+
+
+def group_candidates_for_archive(
     candidates: list[RawCandidate],
-) -> list[RawCandidate]:
-    selected: list[RawCandidate] = []
-    by_transcription: dict[str, RawCandidate] = {}
+) -> list[ArchiveCandidate]:
+    selected: list[ArchiveCandidate] = []
+    by_transcription: dict[str, list[RawCandidate]] = {}
     for candidate in candidates:
-        source = candidate.event.source_path if candidate.event else ""
-        key = candidate.source_block_id if ":transcription:" in source else None
+        key = transcription_group_key(candidate)
         if not key:
-            selected.append(candidate)
+            archive_candidate = archive_candidate_from_raws([candidate])
+            if archive_candidate:
+                selected.append(archive_candidate)
             continue
-        current = by_transcription.get(key)
-        if current is None or (candidate.size, candidate.mtime) > (
-            current.size,
-            current.mtime,
-        ):
-            by_transcription[key] = candidate
-    selected.extend(by_transcription.values())
+        by_transcription.setdefault(key, []).append(candidate)
+    for grouped in by_transcription.values():
+        archive_candidate = archive_candidate_from_raws(grouped)
+        if archive_candidate:
+            selected.append(archive_candidate)
     return sorted(selected, key=lambda item: item.mtime)
 
 
 def build_archive_paths(
     archive_dir: Path,
-    candidate: RawCandidate,
+    candidate: ArchiveCandidate,
 ) -> tuple[Path, Path]:
     page_path = candidate.page_path or "_unmatched"
     segments = [safe_segment(segment) for segment in page_path.split("/") if segment.strip()]
@@ -1431,15 +1649,19 @@ def build_archive_paths(
 
 
 def candidate_metadata(
-    candidate: RawCandidate,
+    candidate: ArchiveCandidate,
     raw_sha256: str,
     wav_path: Path,
     metadata_path: Path,
 ) -> dict[str, Any]:
-    return {
-        "raw_path": str(candidate.raw_path),
+    metadata = {
+        "raw_path": (
+            str(candidate.raw_paths[0])
+            if len(candidate.raw_paths) == 1
+            else json.dumps([str(path) for path in candidate.raw_paths], ensure_ascii=False)
+        ),
         "raw_size": candidate.size,
-        "raw_mtime": candidate.raw_path.stat().st_mtime,
+        "raw_mtime": max(part.candidate.raw_path.stat().st_mtime for part in candidate.parts),
         "raw_sha256": raw_sha256,
         "wav_path": str(wav_path),
         "metadata_path": str(metadata_path),
@@ -1453,6 +1675,23 @@ def candidate_metadata(
         "source_block_id": candidate.source_block_id,
         "event": dataclasses.asdict(candidate.event) if candidate.event else None,
     }
+    if len(candidate.candidates) > 1 or any(
+        part.offset_bytes or part.silence_before_bytes for part in candidate.parts
+    ):
+        metadata["merged_parts"] = [
+            {
+                "raw_path": str(part.candidate.raw_path),
+                "raw_size": part.candidate.size,
+                "raw_mtime": part.candidate.raw_path.stat().st_mtime,
+                "started_at": candidate_started_at(part.candidate).isoformat(),
+                "ended_at": candidate_ended_at(part.candidate).isoformat(),
+                "offset_bytes": part.offset_bytes,
+                "included_bytes": part.included_bytes,
+                "silence_before_bytes": part.silence_before_bytes,
+            }
+            for part in candidate.parts
+        ]
+    return metadata
 
 
 def load_config(path: Path | None) -> dict[str, Any]:
@@ -1794,9 +2033,9 @@ def scan_command(args: argparse.Namespace, config: dict[str, Any]) -> int:
         notion_db,
         min_ready_seconds=max(args.min_stable_seconds, TRANSCRIPTION_READY_SECONDS),
     )
-    candidates = select_best_candidate_per_transcription(candidates)
     client = notion_client_from_config(config) if args.resolve else None
     resolve_candidates(candidates, client, args.fallback_page_id or config.get("fallback_page_id"))
+    archive_candidates = group_candidates_for_archive(candidates)
     if args.json:
         print(
             json.dumps(
@@ -1811,6 +2050,30 @@ def scan_command(args: argparse.Namespace, config: dict[str, Any]) -> int:
                         }
                         for candidate in candidates
                     ],
+                    "archive_candidates": [
+                        {
+                            "raw_paths": [str(path) for path in candidate.raw_paths],
+                            "raw_size": candidate.size,
+                            "recorded_at": candidate.mtime.isoformat(),
+                            "duration_seconds": candidate.duration_seconds,
+                            "expected_filename": candidate.expected_filename,
+                            "page_id": candidate.page_id,
+                            "page_title": candidate.page_title,
+                            "page_path": candidate.page_path,
+                            "page_url": candidate.page_url,
+                            "source_block_id": candidate.source_block_id,
+                            "merged_parts": [
+                                {
+                                    "raw_path": str(part.candidate.raw_path),
+                                    "offset_bytes": part.offset_bytes,
+                                    "included_bytes": part.included_bytes,
+                                    "silence_before_bytes": part.silence_before_bytes,
+                                }
+                                for part in candidate.parts
+                            ],
+                        }
+                        for candidate in archive_candidates
+                    ],
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1820,8 +2083,11 @@ def scan_command(args: argparse.Namespace, config: dict[str, Any]) -> int:
         return 0
     print(f"Notion root: {notion_root}")
     print(f"Notion DB: {notion_db}")
-    print(f"Found {len(events)} metadata event(s), {len(candidates)} raw candidate(s).")
-    for candidate in candidates:
+    print(
+        f"Found {len(events)} metadata event(s), {len(candidates)} raw candidate(s), "
+        f"{len(archive_candidates)} archive candidate(s)."
+    )
+    for candidate in archive_candidates:
         mark = "matched" if candidate.event else "unmatched"
         page = candidate.page_path or "-"
         print(
@@ -1829,7 +2095,9 @@ def scan_command(args: argparse.Namespace, config: dict[str, Any]) -> int:
             f"{candidate.size:>12} bytes  {mark:9}  "
             f"{candidate.duration_seconds / 60:7.1f} min  {page}"
         )
-        print(f"  raw: {candidate.raw_path}")
+        print(f"  raw: {candidate.display_source()}")
+        if len(candidate.parts) > 1:
+            print(f"  merged parts: {len(candidate.parts)}")
         print(f"  name: {candidate.expected_filename}")
         if candidate.event:
             print(f"  event: {candidate.event.source_path}")
@@ -1866,28 +2134,6 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
     archived = 0
     skipped = 0
     deleted = 0
-    candidate_state: dict[str, tuple[str, dict[str, Any] | None]] = {}
-    pending_candidates: list[RawCandidate] = []
-    for candidate in candidates:
-        raw_sha256 = "" if args.dry_run else sha256_file(candidate.raw_path)
-        existing = manifest.get(raw_sha256) if manifest else None
-        candidate_state[str(candidate.raw_path)] = (raw_sha256, existing)
-        if existing and existing.get("uploaded_at") and args.upload and not args.force:
-            existing_wav = Path(existing["wav_path"])
-            existing_metadata = (
-                Path(existing["metadata_path"]) if existing.get("metadata_path") else None
-            )
-            if delete_after_upload:
-                deleted += delete_local_archive_files(
-                    existing_wav,
-                    existing_metadata,
-                    archive_dir,
-                )
-            skipped += 1
-            print(f"skip uploaded existing: {existing['wav_path']}")
-            continue
-        pending_candidates.append(candidate)
-    candidates = pending_candidates
     if candidates:
         events = extract_db_audio_events(
             notion_db,
@@ -1908,13 +2154,28 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
             ]
         if not args.include_unmatched:
             candidates = [candidate for candidate in candidates if candidate.event]
-        candidates = select_best_candidate_per_transcription(candidates)
     client = notion_client_from_config(config) if args.upload and not args.dry_run else None
     fallback_page_id = args.fallback_page_id or config.get("fallback_page_id")
     resolve_candidates(candidates, client, fallback_page_id)
-    for candidate in candidates:
-        raw_sha256, existing = candidate_state.get(str(candidate.raw_path), ("", None))
+    archive_candidates = group_candidates_for_archive(candidates)
+    for candidate in archive_candidates:
+        raw_sha256 = "" if args.dry_run else archive_candidate_sha256(candidate)
+        existing = manifest.get(raw_sha256) if manifest else None
         wav_path, metadata_path = build_archive_paths(archive_dir, candidate)
+        if existing and existing.get("uploaded_at") and args.upload and not args.force:
+            existing_wav = Path(existing["wav_path"])
+            existing_metadata = (
+                Path(existing["metadata_path"]) if existing.get("metadata_path") else None
+            )
+            if delete_after_upload:
+                deleted += delete_local_archive_files(
+                    existing_wav,
+                    existing_metadata,
+                    archive_dir,
+                )
+            skipped += 1
+            print(f"skip uploaded existing: {existing['wav_path']}")
+            continue
         if existing and Path(existing["wav_path"]).exists() and not args.force:
             wav_path = Path(existing["wav_path"])
             if existing.get("metadata_path"):
@@ -1922,9 +2183,9 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
             skipped += 1
             print(f"skip existing: {existing['wav_path']}")
         else:
-            print(f"archive: {candidate.raw_path} -> {wav_path}")
+            print(f"archive: {candidate.display_source()} -> {wav_path}")
             if not args.dry_run:
-                convert_raw_to_wav(candidate.raw_path, wav_path)
+                convert_archive_candidate_to_wav(candidate, wav_path)
                 metadata = candidate_metadata(candidate, raw_sha256, wav_path, metadata_path)
                 metadata_path.parent.mkdir(parents=True, exist_ok=True)
                 metadata_path.write_text(
@@ -1938,13 +2199,19 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
                 if page_id:
                     print(f"dry-run upload: {wav_path} -> page {page_id}")
                 else:
-                    print(f"dry-run upload skipped: page could not be resolved for {candidate.raw_path}")
+                    print(
+                        "dry-run upload skipped: page could not be resolved for "
+                        f"{candidate.display_source()}"
+                    )
                 continue
             if not client:
                 print("upload skipped: Notion token is not set in Keychain or environment")
                 continue
             if not page_id:
-                print(f"upload skipped: page could not be resolved for {candidate.raw_path}")
+                print(
+                    "upload skipped: page could not be resolved for "
+                    f"{candidate.display_source()}"
+                )
                 continue
             if existing and existing.get("uploaded_at") and not args.force:
                 print(f"upload skipped existing: {existing['wav_path']}")
@@ -1960,7 +2227,7 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
             elif existing and existing.get("wav_path"):
                 target_wav = Path(existing["wav_path"])
             else:
-                print(f"upload skipped: WAV file is missing for {candidate.raw_path}")
+                print(f"upload skipped: WAV file is missing for {candidate.display_source()}")
                 continue
             if not args.force:
                 try:

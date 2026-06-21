@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import os
 import sqlite3
 import struct
@@ -126,41 +127,135 @@ class ArchiverTests(unittest.TestCase):
 
         self.assertIsNone(candidate.event)
 
-    def test_select_best_candidate_per_transcription_keeps_largest(self) -> None:
-        smaller = arch.RawCandidate(
+    def test_group_candidates_for_archive_merges_split_transcription(self) -> None:
+        first = arch.RawCandidate(
             raw_path=Path("/tmp/small"),
-            size=100,
+            size=600 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE,
             mtime=local_dt(12, 10),
-            duration_seconds=60,
-            expected_filename="small.wav",
+            duration_seconds=600,
+            expected_filename="first.wav",
             source_block_id="transcription-1",
             event=arch.RecordingEvent(
-                filename="small.wav",
+                filename="first.wav",
                 recorded_at=local_dt(12, 10),
-                source_path="notion.db:transcription:transcription-1:end_delta=0.0s",
+                source_path="notion.db:transcription:transcription-1:start_delta=0.0s",
                 byte_offset=-1,
                 ids=["transcription-1"],
             ),
         )
-        larger = arch.RawCandidate(
+        second = arch.RawCandidate(
             raw_path=Path("/tmp/large"),
-            size=200,
-            mtime=local_dt(12, 11),
-            duration_seconds=120,
-            expected_filename="large.wav",
+            size=300 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE,
+            mtime=local_dt(12, 17),
+            duration_seconds=300,
+            expected_filename="second.wav",
             source_block_id="transcription-1",
             event=arch.RecordingEvent(
-                filename="large.wav",
-                recorded_at=local_dt(12, 11),
+                filename="second.wav",
+                recorded_at=local_dt(12, 17),
                 source_path="notion.db:transcription:transcription-1:end_delta=0.0s",
                 byte_offset=-1,
                 ids=["transcription-1"],
             ),
         )
 
-        selected = arch.select_best_candidate_per_transcription([smaller, larger])
+        selected = arch.group_candidates_for_archive([first, second])
 
-        self.assertEqual(selected, [larger])
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0].raw_paths, [first.raw_path, second.raw_path])
+        self.assertEqual(len(selected[0].parts), 2)
+        self.assertEqual(
+            selected[0].parts[1].silence_before_bytes,
+            120 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE,
+        )
+        self.assertEqual(selected[0].duration_seconds, 1020)
+
+    def test_group_candidates_for_archive_trims_overlapping_snapshots(self) -> None:
+        first = arch.RawCandidate(
+            raw_path=Path("/tmp/first"),
+            size=600 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE,
+            mtime=local_dt(12, 10),
+            duration_seconds=600,
+            expected_filename="first.wav",
+            source_block_id="transcription-1",
+            event=arch.RecordingEvent(
+                filename="first.wav",
+                recorded_at=local_dt(12, 10),
+                source_path="notion.db:transcription:transcription-1:start_delta=0.0s",
+                byte_offset=-1,
+                ids=["transcription-1"],
+            ),
+        )
+        second = arch.RawCandidate(
+            raw_path=Path("/tmp/second"),
+            size=720 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE,
+            mtime=local_dt(12, 12),
+            duration_seconds=720,
+            expected_filename="second.wav",
+            source_block_id="transcription-1",
+            event=arch.RecordingEvent(
+                filename="second.wav",
+                recorded_at=local_dt(12, 12),
+                source_path="notion.db:transcription:transcription-1:end_delta=0.0s",
+                byte_offset=-1,
+                ids=["transcription-1"],
+            ),
+        )
+
+        selected = arch.group_candidates_for_archive([first, second])
+
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(len(selected[0].parts), 2)
+        self.assertEqual(
+            selected[0].parts[1].offset_bytes,
+            600 * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE,
+        )
+        self.assertEqual(selected[0].duration_seconds, 720)
+
+    def test_convert_archive_candidate_to_wav_inserts_silence_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first_path = root / "first.raw"
+            second_path = root / "second.raw"
+            one_second = arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE
+            first_path.write_bytes(b"\x01" * one_second)
+            second_path.write_bytes(b"\x02" * one_second)
+            first_mtime = local_dt(12, 0, 1).timestamp()
+            second_mtime = local_dt(12, 0, 3).timestamp()
+            os.utime(first_path, (first_mtime, first_mtime))
+            os.utime(second_path, (second_mtime, second_mtime))
+            first = arch.RawCandidate(
+                raw_path=first_path,
+                size=one_second,
+                mtime=local_dt(12, 0, 1),
+                duration_seconds=1,
+                expected_filename="first.wav",
+                source_block_id="transcription-1",
+            )
+            second = arch.RawCandidate(
+                raw_path=second_path,
+                size=one_second,
+                mtime=local_dt(12, 0, 3),
+                duration_seconds=1,
+                expected_filename="second.wav",
+                source_block_id="transcription-1",
+            )
+            archive_candidate = arch.archive_candidate_from_raws([first, second])
+            self.assertIsNotNone(archive_candidate)
+            assert archive_candidate is not None
+            wav_path = root / "merged.wav"
+
+            arch.convert_archive_candidate_to_wav(archive_candidate, wav_path)
+
+            silence = b"\0" * one_second
+            expected_raw = first_path.read_bytes() + silence + second_path.read_bytes()
+            data = wav_path.read_bytes()
+            self.assertEqual(data[:4], b"RIFF")
+            self.assertEqual(data[44:], expected_raw)
+            self.assertEqual(
+                arch.archive_candidate_sha256(archive_candidate),
+                hashlib.sha256(expected_raw).hexdigest(),
+            )
 
     def test_transcription_match_accepts_exact_end_over_nearby_candidate(self) -> None:
         candidate = arch.RawCandidate(
