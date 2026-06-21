@@ -462,6 +462,93 @@ class ArchiverTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_transcription_contexts_can_filter_by_since_days(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "notion.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE block (
+                  id TEXT,
+                  properties TEXT,
+                  created_time INTEGER,
+                  last_edited_time INTEGER,
+                  alive INTEGER,
+                  version INTEGER,
+                  meta_last_access_timestamp INTEGER,
+                  type TEXT,
+                  parent_table TEXT,
+                  parent_id TEXT
+                )
+                """
+            )
+            now_ms = int(time.time() * 1000)
+            old_ms = now_ms - 10 * 24 * 60 * 60 * 1000
+            rows = [
+                ("old", old_ms, old_ms),
+                ("new", now_ms, now_ms),
+            ]
+            for block_id, created, edited in rows:
+                conn.execute(
+                    """
+                    INSERT INTO block
+                    VALUES (?, ?, ?, ?, 1, 1, 1, 'transcription', 'space', 'root')
+                    """,
+                    (block_id, "{}", created, edited),
+                )
+            conn.commit()
+            conn.close()
+
+            db = arch.LocalNotionDb(db_path)
+            try:
+                contexts = db.transcription_contexts(since_days=1)
+            finally:
+                db.close()
+
+            self.assertEqual([context.block_id for context in contexts], ["new"])
+
+    def test_audio_recording_events_can_filter_by_since_days(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "notion.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE block (
+                  id TEXT,
+                  properties TEXT,
+                  created_time INTEGER,
+                  last_edited_time INTEGER,
+                  alive INTEGER,
+                  version INTEGER,
+                  meta_last_access_timestamp INTEGER,
+                  type TEXT,
+                  parent_table TEXT,
+                  parent_id TEXT
+                )
+                """
+            )
+            now_ms = int(time.time() * 1000)
+            old_ms = now_ms - 10 * 24 * 60 * 60 * 1000
+            title = '{"title":[["Audio Recording 2026-06-03 at 12.00.00 PM.wav"]]}'
+            for block_id, created, edited in [("old", old_ms, old_ms), ("new", now_ms, now_ms)]:
+                conn.execute(
+                    """
+                    INSERT INTO block
+                    VALUES (?, ?, ?, ?, 1, 1, 1, 'audio', 'space', 'root')
+                    """,
+                    (block_id, title, created, edited),
+                )
+            conn.commit()
+            conn.close()
+
+            db = arch.LocalNotionDb(db_path)
+            try:
+                events = db.audio_recording_events(since_days=1)
+            finally:
+                db.close()
+
+            self.assertEqual([event.ids[0] for event in events], ["new"])
+
     def test_manifest_get_does_not_require_python_310_zip_strict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             manifest = arch.Manifest(Path(tmp))

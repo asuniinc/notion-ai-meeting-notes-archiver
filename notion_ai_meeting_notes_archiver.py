@@ -972,27 +972,16 @@ def resolve_page_path(client: NotionClient, page_id: str, max_depth: int = 20) -
 class LocalNotionDb:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        self._tmpdir = tempfile.TemporaryDirectory(prefix="notion-ai-notion-db-")
-        self._snapshot_path = Path(self._tmpdir.name) / db_path.name
-        try:
-            self._copy_sqlite_snapshot(db_path, self._snapshot_path)
-        except (OSError, sqlite3.Error):
-            self._tmpdir.cleanup()
-            raise
-        uri = f"{self._snapshot_path.as_uri()}?mode=ro&immutable=1"
+        uri = f"{db_path.as_uri()}?mode=ro"
         try:
             self.conn = sqlite3.connect(uri, uri=True, timeout=5)
             self.conn.execute("PRAGMA busy_timeout = 5000")
         except sqlite3.Error:
-            self._tmpdir.cleanup()
             raise
         self.conn.row_factory = sqlite3.Row
 
     def close(self) -> None:
-        try:
-            self.conn.close()
-        finally:
-            self._tmpdir.cleanup()
+        self.conn.close()
 
     @staticmethod
     def _copy_sqlite_snapshot(src: Path, dst: Path) -> None:
@@ -1054,24 +1043,24 @@ class LocalNotionDb:
             "source_block_id": block_id,
         }
 
-    def audio_recording_events(self) -> list[RecordingEvent]:
+    def audio_recording_events(self, since_days: int | None = None) -> list[RecordingEvent]:
+        params: tuple[Any, ...] = ()
+        cutoff_clause = ""
+        if since_days is not None:
+            cutoff_ms = (time.time() - since_days * 24 * 60 * 60) * 1000
+            cutoff_clause = "AND (created_time >= ? OR last_edited_time >= ?)"
+            params = (cutoff_ms, cutoff_ms)
         rows = self.conn.execute(
-            """
+            f"""
             SELECT id, properties, created_time, last_edited_time
-            FROM (
-              SELECT *,
-                     ROW_NUMBER() OVER (
-                       PARTITION BY id
-                       ORDER BY alive DESC, version DESC, meta_last_access_timestamp DESC
-                     ) AS rn
-              FROM block
-              WHERE type = 'audio'
-                AND properties LIKE '%Audio Recording%'
-                AND alive = 1
-            )
-            WHERE rn = 1
+            FROM block
+            WHERE type = 'audio'
+              AND properties LIKE '%Audio Recording%'
+              AND alive = 1
+              {cutoff_clause}
             ORDER BY created_time
-            """
+            """,
+            params,
         ).fetchall()
         events: list[RecordingEvent] = []
         for row in rows:
@@ -1102,24 +1091,24 @@ class LocalNotionDb:
             )
         return events
 
-    def transcription_contexts(self) -> list[TranscriptionContext]:
+    def transcription_contexts(self, since_days: int | None = None) -> list[TranscriptionContext]:
+        params: tuple[Any, ...] = ()
+        cutoff_clause = ""
+        if since_days is not None:
+            cutoff_ms = (time.time() - since_days * 24 * 60 * 60) * 1000
+            cutoff_clause = "AND (created_time >= ? OR last_edited_time >= ?)"
+            params = (cutoff_ms, cutoff_ms)
         rows = self.conn.execute(
-            """
+            f"""
             SELECT id, properties, created_time, last_edited_time
-            FROM (
-              SELECT *,
-                     ROW_NUMBER() OVER (
-                       PARTITION BY id
-                       ORDER BY alive DESC, version DESC, meta_last_access_timestamp DESC
-                     ) AS rn
-              FROM block
-              WHERE type = 'transcription'
-                AND alive = 1
-                AND created_time IS NOT NULL
-            )
-            WHERE rn = 1
+            FROM block
+            WHERE type = 'transcription'
+              AND alive = 1
+              AND created_time IS NOT NULL
+              {cutoff_clause}
             ORDER BY created_time
-            """
+            """,
+            params,
         ).fetchall()
         contexts: list[TranscriptionContext] = []
         for row in rows:
@@ -1143,7 +1132,10 @@ class LocalNotionDb:
         return contexts
 
 
-def extract_db_audio_events(notion_db: Path) -> list[RecordingEvent]:
+def extract_db_audio_events(
+    notion_db: Path,
+    since_days: int | None = None,
+) -> list[RecordingEvent]:
     if not notion_db.exists():
         return []
     try:
@@ -1151,14 +1143,17 @@ def extract_db_audio_events(notion_db: Path) -> list[RecordingEvent]:
     except (OSError, sqlite3.Error):
         return []
     try:
-        return db.audio_recording_events()
+        return db.audio_recording_events(since_days=since_days)
     except sqlite3.Error:
         return []
     finally:
         db.close()
 
 
-def extract_db_transcription_contexts(notion_db: Path) -> list[TranscriptionContext]:
+def extract_db_transcription_contexts(
+    notion_db: Path,
+    since_days: int | None = None,
+) -> list[TranscriptionContext]:
     if not notion_db.exists():
         return []
     try:
@@ -1166,7 +1161,7 @@ def extract_db_transcription_contexts(notion_db: Path) -> list[TranscriptionCont
     except (OSError, sqlite3.Error):
         return []
     try:
-        return db.transcription_contexts()
+        return db.transcription_contexts(since_days=since_days)
     except sqlite3.Error:
         return []
     finally:
@@ -1781,7 +1776,10 @@ def resolve_candidates(
 def scan_command(args: argparse.Namespace, config: dict[str, Any]) -> int:
     notion_root = expand(args.notion_root or config.get("notion_root", DEFAULT_NOTION_ROOT))
     notion_db = expand(args.notion_db or config.get("notion_db", DEFAULT_NOTION_DB))
-    events = extract_db_audio_events(notion_db) + extract_events(notion_root, args.since_days)
+    events = extract_db_audio_events(
+        notion_db,
+        since_days=args.since_days,
+    ) + extract_events(notion_root, args.since_days)
     candidates = scan_raw_candidates(
         notion_root,
         min_size=args.min_size_mb * 1024 * 1024,
@@ -1792,7 +1790,7 @@ def scan_command(args: argparse.Namespace, config: dict[str, Any]) -> int:
     match_events(candidates, events)
     match_transcription_contexts(
         candidates,
-        extract_db_transcription_contexts(notion_db),
+        extract_db_transcription_contexts(notion_db, since_days=args.since_days),
         notion_db,
         min_ready_seconds=max(args.min_stable_seconds, TRANSCRIPTION_READY_SECONDS),
     )
@@ -1891,11 +1889,14 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
         pending_candidates.append(candidate)
     candidates = pending_candidates
     if candidates:
-        events = extract_db_audio_events(notion_db) + extract_events(notion_root, args.since_days)
+        events = extract_db_audio_events(
+            notion_db,
+            since_days=args.since_days,
+        ) + extract_events(notion_root, args.since_days)
         match_events(candidates, events)
         match_transcription_contexts(
             candidates,
-            extract_db_transcription_contexts(notion_db),
+            extract_db_transcription_contexts(notion_db, since_days=args.since_days),
             notion_db,
             min_ready_seconds=max(args.min_stable_seconds, TRANSCRIPTION_READY_SECONDS),
         )
