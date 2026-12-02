@@ -70,6 +70,13 @@ TRANSCRIPTION_AMBIGUITY_MARGIN_SECONDS = 15
 TRANSCRIPTION_EXACT_END_SECONDS = 1
 TRANSCRIPTION_READY_SECONDS = 600
 ARCHIVE_MARKER_PREFIX = "Notion AI Meeting Notes Archive ID:"
+# Notion stores AI Meeting Notes in two shapes, and both can exist side by side:
+# an inline `transcription` block inside a regular page, and a full-page
+# `meeting_note_page` whose recording history lives in its `format` column.
+MEETING_NOTE_PAGE_TYPE = "meeting_note_page"
+PAGE_BLOCK_TYPES = ("page", MEETING_NOTE_PAGE_TYPE)
+MEETING_NOTE_RECORDING_STATE = "transcribing"
+FULL_PAGE_MEETING_NOTE_ERROR = "full-page meeting notes"
 
 AUDIO_NAME_RE = re.compile(
     rb"Audio Recording (?P<date>\d{4}-\d{2}-\d{2}) at "
@@ -278,6 +285,40 @@ def block_title_from_properties(properties: str | None) -> str | None:
         if text:
             return text
     return None
+
+
+def meeting_note_recording_segments(
+    format_json: str | None,
+) -> tuple[list[tuple[int, int]], int | None, bool]:
+    """Read recording segments from a meeting_note_page's state history.
+
+    A segment starts when the state becomes "transcribing" and ends at the next
+    state change. Returns (segments in Notion ms, last change ms, still recording).
+    """
+    history = parse_json_object(format_json).get("transcription_state_history")
+    if not isinstance(history, list):
+        return [], None, False
+    entries = sorted(
+        (
+            entry
+            for entry in history
+            if isinstance(entry, dict) and isinstance(entry.get("timestamp"), (int, float))
+        ),
+        key=lambda entry: entry["timestamp"],
+    )
+    segments: list[tuple[int, int]] = []
+    started_ms: int | None = None
+    for entry in entries:
+        timestamp = int(entry["timestamp"])
+        if entry.get("state") == MEETING_NOTE_RECORDING_STATE:
+            if started_ms is None:
+                started_ms = timestamp
+            continue
+        if started_ms is not None:
+            segments.append((started_ms, timestamp))
+            started_ms = None
+    last_change_ms = int(entries[-1]["timestamp"]) if entries else None
+    return segments, last_change_ms, started_ms is not None
 
 
 def convert_raw_to_wav(src: Path, dst: Path) -> None:
@@ -698,6 +739,10 @@ class TranscriptionContext:
     page_title: str | None = None
     page_path: str | None = None
     page_url: str | None = None
+    # When the context stopped changing. Readiness is judged from this instead of
+    # ended_at when set (full-page meeting notes keep one context per recording
+    # segment, but the page as a whole must be idle before any segment is used).
+    ready_at: dt.datetime | None = None
 
 
 class Manifest:
@@ -985,6 +1030,59 @@ class NotionClient:
             }
         return None
 
+    def list_comments(self, block_id: str) -> list[dict[str, Any]]:
+        comments: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            query = {"block_id": block_id, "page_size": "100"}
+            if cursor:
+                query["start_cursor"] = cursor
+            response = self.request_json(
+                "GET",
+                f"/comments?{urllib.parse.urlencode(query)}",
+            )
+            comments.extend(response.get("results", []))
+            if not response.get("has_more"):
+                return comments
+            cursor = response.get("next_cursor")
+            if not cursor:
+                return comments
+
+    def find_archived_audio_comment(
+        self,
+        page_id: str,
+        raw_sha256: str,
+    ) -> dict[str, str | None] | None:
+        marker = archive_marker(raw_sha256)
+        for comment in self.list_comments(page_id):
+            text = "".join(
+                part.get("plain_text", "") for part in comment.get("rich_text", [])
+            )
+            if marker in text:
+                return {"marker_block_id": None, "uploaded_block_id": comment.get("id")}
+        return None
+
+    def find_archived_audio(
+        self,
+        page_id: str,
+        raw_sha256: str,
+        title: str,
+    ) -> dict[str, str | None] | None:
+        """Look for an earlier upload in the page body, then in page comments."""
+        body_error: NotionApiError | None = None
+        try:
+            found = self.find_archived_audio_block(page_id, raw_sha256, title)
+            if found:
+                return found
+        except NotionApiError as exc:
+            body_error = exc
+        try:
+            return self.find_archived_audio_comment(page_id, raw_sha256)
+        except NotionApiError:
+            if body_error:
+                raise body_error
+            raise
+
     def append_paragraph_block(self, page_or_block_id: str, text: str) -> dict[str, Any]:
         return self.request_json(
             "PATCH",
@@ -1092,6 +1190,56 @@ class NotionClient:
             f"/blocks/{page_or_block_id}/children",
             {"children": children},
         )
+
+    def create_audio_comment(
+        self,
+        page_id: str,
+        file_upload_id: str,
+        title: str,
+        raw_sha256: str,
+    ) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/comments",
+            {
+                "parent": {"page_id": page_id},
+                "rich_text": [
+                    {
+                        "type": "text",
+                        "text": {
+                            "content": (
+                                f"Archived audio: {title}\n{archive_marker(raw_sha256)}"
+                            )
+                        },
+                    }
+                ],
+                "attachments": [{"file_upload_id": file_upload_id}],
+            },
+        )
+
+    def attach_audio(
+        self,
+        page_id: str,
+        file_upload_id: str,
+        title: str,
+        raw_sha256: str,
+    ) -> tuple[str | None, str]:
+        """Attach an uploaded file to the page; returns (block or comment id, method).
+
+        Regular pages get an audio block in the body. Full-page meeting notes
+        refuse new children, so the file goes into a page comment instead.
+        """
+        try:
+            attach = self.append_audio_block(page_id, file_upload_id, title, raw_sha256)
+        except NotionApiError as exc:
+            if FULL_PAGE_MEETING_NOTE_ERROR not in str(exc):
+                raise
+            comment = self.create_audio_comment(page_id, file_upload_id, title, raw_sha256)
+            return comment.get("id"), "comment"
+        uploaded_block_id = None
+        if attach.get("results"):
+            uploaded_block_id = attach["results"][-1].get("id")
+        return uploaded_block_id, "block"
 
 
 def block_plain_text(block: dict[str, Any]) -> str:
@@ -1231,7 +1379,7 @@ class LocalNotionDb:
                 break
             current = self.get_block(current["parent_id"])
 
-        page_rows = [row for row in chain if row["type"] == "page"]
+        page_rows = [row for row in chain if row["type"] in PAGE_BLOCK_TYPES]
         if not page_rows:
             return {
                 "page_id": None,
@@ -1341,6 +1489,71 @@ class LocalNotionDb:
                     page_url=context.get("page_url"),
                 )
             )
+        contexts.extend(self.meeting_note_page_contexts(since_days=since_days))
+        contexts.sort(key=lambda item: item.started_at)
+        return contexts
+
+    def has_column(self, table: str, column: str) -> bool:
+        rows = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return any(row["name"] == column for row in rows)
+
+    def meeting_note_page_contexts(
+        self,
+        since_days: int | None = None,
+    ) -> list[TranscriptionContext]:
+        """One context per recording segment of each full-page meeting note.
+
+        The page itself is the upload target, so every segment of a page shares
+        block_id == page id; split raw chunks of one meeting are then merged by
+        group_candidates_for_archive().
+        """
+        if not self.has_column("block", "format"):
+            return []
+        params: tuple[Any, ...] = (MEETING_NOTE_PAGE_TYPE,)
+        cutoff_clause = ""
+        if since_days is not None:
+            cutoff_ms = (time.time() - since_days * 24 * 60 * 60) * 1000
+            cutoff_clause = "AND (created_time >= ? OR last_edited_time >= ?)"
+            params = (MEETING_NOTE_PAGE_TYPE, cutoff_ms, cutoff_ms)
+        rows = self.conn.execute(
+            f"""
+            SELECT id, properties, format, created_time, last_edited_time
+            FROM block
+            WHERE type = ?
+              AND alive = 1
+              AND format LIKE '%transcription_state_history%'
+              {cutoff_clause}
+            ORDER BY created_time
+            """,
+            params,
+        ).fetchall()
+        contexts: list[TranscriptionContext] = []
+        for row in rows:
+            segments, last_change_ms, still_recording = meeting_note_recording_segments(
+                row["format"]
+            )
+            if still_recording or not segments:
+                continue
+            ready_ms = max(last_change_ms or 0, row["last_edited_time"] or 0)
+            context = self.resolve_block_context(row["id"])
+            title = block_title_from_properties(row["properties"])
+            for started_ms, ended_ms in segments:
+                started_at = local_datetime_from_notion_ms(started_ms)
+                if not started_at:
+                    continue
+                contexts.append(
+                    TranscriptionContext(
+                        block_id=row["id"],
+                        title=title,
+                        started_at=started_at,
+                        ended_at=local_datetime_from_notion_ms(ended_ms),
+                        page_id=context.get("page_id"),
+                        page_title=context.get("page_title"),
+                        page_path=context.get("page_path"),
+                        page_url=context.get("page_url"),
+                        ready_at=local_datetime_from_notion_ms(ready_ms),
+                    )
+                )
         return contexts
 
 
@@ -1545,7 +1758,8 @@ def match_transcription_contexts(
                 continue
             if not context.ended_at:
                 continue
-            if (now - context.ended_at).total_seconds() < min_ready_seconds:
+            ready_at = context.ready_at or context.ended_at
+            if (now - ready_at).total_seconds() < min_ready_seconds:
                 continue
             start_delta = abs(
                 (context.started_at - candidate_started_at).total_seconds()
@@ -2231,7 +2445,7 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
                 continue
             if not args.force:
                 try:
-                    remote = client.find_archived_audio_block(
+                    remote = client.find_archived_audio(
                         page_id,
                         raw_sha256,
                         target_wav.name,
@@ -2263,7 +2477,7 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
             try:
                 response = client.upload_file(target_wav, target_wav.name)
                 upload_id = response["id"]
-                attach = client.append_audio_block(
+                uploaded_block_id, attach_method = client.attach_audio(
                     page_id,
                     upload_id,
                     target_wav.name,
@@ -2275,12 +2489,10 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
                     f"{target_wav.name} -> {page_id}: {str(exc).splitlines()[0]}"
                 )
                 continue
-            uploaded_block_id = None
-            if attach.get("results"):
-                uploaded_block_id = attach["results"][-1].get("id")
             metadata = candidate_metadata(candidate, raw_sha256, target_wav, metadata_path)
             metadata["file_upload_id"] = upload_id
             metadata["uploaded_block_id"] = uploaded_block_id
+            metadata["attach_method"] = attach_method
             metadata["uploaded_at"] = now_iso()
             metadata_path.parent.mkdir(parents=True, exist_ok=True)
             metadata_path.write_text(
@@ -2290,7 +2502,7 @@ def archive_once(args: argparse.Namespace, config: dict[str, Any]) -> int:
             if delete_after_upload:
                 deleted += delete_local_archive_files(target_wav, metadata_path, archive_dir)
             uploaded += 1
-            print(f"uploaded: {target_wav.name} -> {page_id}")
+            print(f"uploaded: {target_wav.name} -> {page_id} ({attach_method})")
     print(
         "done: "
         f"archived={archived}, skipped={skipped}, uploaded={uploaded}, "

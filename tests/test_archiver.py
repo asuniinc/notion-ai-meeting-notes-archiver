@@ -671,5 +671,284 @@ class ArchiverTests(unittest.TestCase):
             self.assertEqual(arch.extract_db_transcription_contexts(db_path), [])
 
 
+def notion_ms(value: dt.datetime) -> int:
+    return int(value.timestamp() * 1000)
+
+
+def history_entry(state: str, at: dt.datetime) -> dict[str, object]:
+    return {"state": state, "timestamp": notion_ms(at)}
+
+
+def raw_candidate(path: str, mtime: dt.datetime, seconds: int) -> arch.RawCandidate:
+    return arch.RawCandidate(
+        raw_path=Path(path),
+        size=seconds * arch.RAW_SAMPLE_RATE * arch.RAW_BYTES_PER_SAMPLE,
+        mtime=mtime,
+        duration_seconds=seconds,
+        expected_filename=f"{path}.wav",
+    )
+
+
+def create_block_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE block (
+          id TEXT,
+          properties TEXT,
+          format TEXT,
+          created_time INTEGER,
+          last_edited_time INTEGER,
+          alive INTEGER,
+          version INTEGER,
+          meta_last_access_timestamp INTEGER,
+          type TEXT,
+          parent_table TEXT,
+          parent_id TEXT
+        )
+        """
+    )
+
+
+class MeetingNotePageTests(unittest.TestCase):
+    """Full-page meeting notes (`meeting_note_page`) alongside inline transcriptions."""
+
+    def test_recording_segments_follow_pause_and_resume(self) -> None:
+        history = [
+            history_entry("initial", local_dt(11, 0, 54)),
+            history_entry("transcribing", local_dt(11, 1, 7)),
+            history_entry("paused", local_dt(11, 7, 22)),
+            history_entry("idle", local_dt(11, 7, 33)),
+            history_entry("transcribing", local_dt(11, 7, 38)),
+            history_entry("paused", local_dt(12, 14, 59)),
+            history_entry("idle", local_dt(12, 15, 28)),
+        ]
+
+        segments, last_change, still_recording = arch.meeting_note_recording_segments(
+            arch.json.dumps({"transcription_state_history": history})
+        )
+
+        self.assertEqual(
+            segments,
+            [
+                (notion_ms(local_dt(11, 1, 7)), notion_ms(local_dt(11, 7, 22))),
+                (notion_ms(local_dt(11, 7, 38)), notion_ms(local_dt(12, 14, 59))),
+            ],
+        )
+        self.assertEqual(last_change, notion_ms(local_dt(12, 15, 28)))
+        self.assertFalse(still_recording)
+
+    def test_recording_segments_report_ongoing_recording(self) -> None:
+        history = [
+            history_entry("transcribing", local_dt(11, 1)),
+            history_entry("paused", local_dt(11, 7)),
+            history_entry("transcribing", local_dt(11, 8)),
+        ]
+
+        segments, _, still_recording = arch.meeting_note_recording_segments(
+            arch.json.dumps({"transcription_state_history": history})
+        )
+
+        self.assertEqual(len(segments), 1)
+        self.assertTrue(still_recording)
+
+    def test_recording_segments_ignore_missing_history(self) -> None:
+        self.assertEqual(arch.meeting_note_recording_segments(None), ([], None, False))
+        self.assertEqual(arch.meeting_note_recording_segments("{}"), ([], None, False))
+
+    def test_local_db_reads_both_meeting_note_shapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "notion.db"
+            conn = sqlite3.connect(db_path)
+            create_block_table(conn)
+            title = arch.json.dumps({"title": [["Weekly sync"]]})
+            inline_title = arch.json.dumps({"title": [["Regular page"]]})
+            history = arch.json.dumps(
+                {
+                    "transcription_state_history": [
+                        history_entry("transcribing", local_dt(11, 1)),
+                        history_entry("paused", local_dt(11, 30)),
+                        history_entry("idle", local_dt(11, 31)),
+                    ]
+                }
+            )
+            recording = arch.json.dumps(
+                {
+                    "transcription_state_history": [
+                        history_entry("transcribing", local_dt(13, 0)),
+                    ]
+                }
+            )
+            rows = [
+                # Inline transcription block inside a regular page.
+                ("page-1", inline_title, "{}", local_dt(9, 0), local_dt(9, 0), "page", "space", "root"),
+                ("tx-1", "{}", "{}", local_dt(9, 0), local_dt(9, 30), "transcription", "block", "page-1"),
+                # Finished full-page meeting note.
+                ("mn-1", title, history, local_dt(11, 0), local_dt(11, 31), "meeting_note_page", "collection", "c"),
+                # Full-page meeting note that is still recording.
+                ("mn-2", title, recording, local_dt(13, 0), local_dt(13, 5), "meeting_note_page", "collection", "c"),
+            ]
+            for block_id, props, fmt, created, edited, block_type, parent_table, parent_id in rows:
+                conn.execute(
+                    "INSERT INTO block VALUES (?, ?, ?, ?, ?, 1, 1, 1, ?, ?, ?)",
+                    (
+                        block_id,
+                        props,
+                        fmt,
+                        notion_ms(created),
+                        notion_ms(edited),
+                        block_type,
+                        parent_table,
+                        parent_id,
+                    ),
+                )
+            conn.commit()
+            conn.close()
+
+            db = arch.LocalNotionDb(db_path)
+            try:
+                contexts = db.transcription_contexts()
+            finally:
+                db.close()
+
+        self.assertEqual([context.block_id for context in contexts], ["tx-1", "mn-1"])
+        inline, full_page = contexts
+        self.assertEqual(inline.page_id, "page-1")
+        self.assertIsNone(inline.ready_at)
+        self.assertEqual(full_page.page_id, "mn-1")
+        self.assertEqual(full_page.page_title, "Weekly sync")
+        self.assertEqual(full_page.started_at, local_dt(11, 1))
+        self.assertEqual(full_page.ended_at, local_dt(11, 30))
+        self.assertEqual(full_page.ready_at, local_dt(11, 31))
+
+    def test_meeting_note_contexts_skip_db_without_format_column(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "notion.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE block (id TEXT, type TEXT)")
+            conn.commit()
+            conn.close()
+
+            db = arch.LocalNotionDb(db_path)
+            try:
+                self.assertEqual(db.meeting_note_page_contexts(), [])
+            finally:
+                db.close()
+
+    def test_split_meeting_note_chunks_match_and_merge_into_one_page(self) -> None:
+        segments = [
+            (local_dt(11, 1, 7), local_dt(11, 7, 22)),
+            (local_dt(11, 7, 38), local_dt(12, 14, 59)),
+        ]
+        contexts = [
+            arch.TranscriptionContext(
+                block_id="mn-1",
+                title="Bank meeting",
+                started_at=start,
+                ended_at=end,
+                page_id="mn-1",
+                ready_at=local_dt(12, 15, 28),
+            )
+            for start, end in segments
+        ]
+        first = raw_candidate("first", local_dt(11, 7, 22), 375)
+        second = raw_candidate("second", local_dt(12, 14, 59), 4044)
+
+        arch.match_transcription_contexts(
+            [first, second],
+            contexts,
+            Path("notion.db"),
+            now=local_dt(12, 30),
+        )
+        selected = arch.group_candidates_for_archive([first, second])
+
+        self.assertEqual(first.page_id, "mn-1")
+        self.assertEqual(second.page_id, "mn-1")
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0].raw_paths, [first.raw_path, second.raw_path])
+
+    def test_meeting_note_waits_until_page_is_idle(self) -> None:
+        context = arch.TranscriptionContext(
+            block_id="mn-1",
+            title=None,
+            started_at=local_dt(11, 0),
+            ended_at=local_dt(11, 30),
+            page_id="mn-1",
+            ready_at=local_dt(12, 5),
+        )
+        candidate = raw_candidate("first", local_dt(11, 30), 1800)
+
+        arch.match_transcription_contexts(
+            [candidate],
+            [context],
+            Path("notion.db"),
+            now=local_dt(12, 10),
+            min_ready_seconds=600,
+        )
+
+        self.assertIsNone(candidate.event)
+
+
+class AttachAudioTests(unittest.TestCase):
+    def test_regular_page_gets_audio_block(self) -> None:
+        client = FakeNotionClient()
+
+        block_id, method = client.attach_audio("page-id", "upload-id", "a.wav", "a" * 64)
+
+        self.assertEqual((block_id, method), ("test-block-id", "block"))
+        self.assertEqual([call[0] for call in client.calls], ["PATCH"])
+
+    def test_full_page_meeting_note_falls_back_to_comment(self) -> None:
+        client = FakeNotionClient()
+        original = client.request_json
+
+        def refuse_children(method, path_or_url, body=None, *, expected=(200,)):
+            if method == "PATCH":
+                client.calls.append((method, path_or_url, body))
+                raise arch.NotionApiError(
+                    "PATCH /children returned 400: Children cannot be appended to "
+                    "full-page meeting notes or their managed content."
+                )
+            return original(method, path_or_url, body, expected=expected)
+
+        client.request_json = refuse_children  # type: ignore[method-assign]
+
+        block_id, method = client.attach_audio("page-id", "upload-id", "a.wav", "a" * 64)
+
+        self.assertEqual((block_id, method), ("test-block-id", "comment"))
+        comment_call = client.calls[-1]
+        self.assertEqual(comment_call[:2], ("POST", "/comments"))
+        body = comment_call[2]
+        self.assertEqual(body["parent"], {"page_id": "page-id"})
+        self.assertEqual(body["attachments"], [{"file_upload_id": "upload-id"}])
+        self.assertIn(arch.archive_marker("a" * 64), body["rich_text"][0]["text"]["content"])
+
+    def test_other_append_errors_are_not_swallowed(self) -> None:
+        client = FakeNotionClient()
+
+        def fail(method, path_or_url, body=None, *, expected=(200,)):
+            raise arch.NotionApiError("PATCH returned 404: object_not_found")
+
+        client.request_json = fail  # type: ignore[method-assign]
+
+        with self.assertRaises(arch.NotionApiError):
+            client.attach_audio("page-id", "upload-id", "a.wav", "a" * 64)
+
+    def test_find_archived_audio_checks_comments(self) -> None:
+        client = arch.NotionClient("test-token")
+        raw_sha = "c" * 64
+        client.list_block_children = lambda _: []  # type: ignore[method-assign]
+        client.list_comments = lambda _: [  # type: ignore[method-assign]
+            {"id": "other", "rich_text": [{"plain_text": "unrelated"}]},
+            {
+                "id": "comment-id",
+                "rich_text": [{"plain_text": f"Archived audio: a.wav\n{arch.archive_marker(raw_sha)}"}],
+            },
+        ]
+
+        found = client.find_archived_audio("page-id", raw_sha, "a.wav")
+
+        self.assertEqual(found, {"marker_block_id": None, "uploaded_block_id": "comment-id"})
+
+
 if __name__ == "__main__":
     unittest.main()
